@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { turnReducer, initialTurn, transcriptToMessages, type Action, type TurnState } from "../src/app/turnReducer"
-import type { Part, ToolPart } from "../src/types/message"
+import { cap } from "../src/components/chat/PromptCard"
+import { clarifyQuestions, prompt } from "../src/context/server-requests"
+import type { Part, PromptReq, ToolPart } from "../src/types/message"
 
 function run(actions: Action[]): TurnState {
   return actions.reduce(turnReducer, initialTurn)
@@ -265,5 +267,93 @@ describe("transcriptToMessages", () => {
     ])
     expect(ms).toHaveLength(1)
     expect(ms[0].role).toBe("user")
+  })
+})
+
+describe("clarify normalization and defensive helpers", () => {
+  test("cap handles nullish, non-string, and overlong inputs without throwing", () => {
+    expect(cap(undefined)).toBe("")
+    expect(cap(null)).toBe("")
+    expect(cap(42)).toBe("42")
+    expect(cap("short", 10)).toBe("short")
+    expect(cap("abcdefghijk", 5)).toBe("abcd…")
+  })
+
+  test("prompt parses batch clarify, missing qids, and legacy single-question payloads", () => {
+    const batch = prompt({
+      id: "srq-batch",
+      method: "clarify",
+      params: {
+        session_id: "sid-1",
+        questions: [
+          { question: "Pick branch", choices: ["main", "dev", 99] },
+          { qid: "q0", question: "Pick targets", choices: ["linux", "mac"], multi_select: true },
+        ],
+        answers: { q0: "main", skipped: null, invalid: 123 },
+      },
+    })
+    expect(batch).toEqual({
+      id: "srq-batch",
+      session_id: "sid-1",
+      variant: "clarify",
+      questions: [
+        { qid: "q0", question: "Pick branch", choices: ["main", "dev"], multi_select: false },
+        { qid: "q1-1", question: "Pick targets", choices: ["linux", "mac"], multi_select: true },
+      ],
+      answers: { q0: "main", skipped: null },
+    })
+
+    const single = prompt({
+      id: "srq-single",
+      method: "clarify",
+      params: { session_id: "sid-1", question: "Continue?", choices: ["yes", "no"] },
+    })
+    expect(single).toEqual({
+      id: "srq-single",
+      session_id: "sid-1",
+      variant: "clarify",
+      questions: [{ qid: "q0", question: "Continue?", choices: ["yes", "no"], multi_select: false }],
+      answers: undefined,
+    })
+
+    const arrayAnswers = prompt({
+      id: "srq-arr",
+      method: "clarify",
+      params: { session_id: "sid-1", question: "Name?", answers: ["not-a-map"] },
+    })
+    expect(arrayAnswers).toMatchObject({ variant: "clarify", answers: undefined })
+
+    expect(prompt({ id: "srq-empty", method: "clarify", params: { session_id: "sid-1", questions: [] } })).toBeNull()
+    expect(prompt({ id: "srq-blank", method: "clarify", params: { session_id: "sid-1", question: "   " } })).toBeNull()
+    expect(clarifyQuestions(null)).toEqual([])
+  })
+
+  test("prompt.answered records batch clarify questions and survives malformed req shapes", () => {
+    const batchReq: PromptReq = {
+      id: "c-batch",
+      session_id: "sid-1",
+      variant: "clarify",
+      questions: [
+        { qid: "q0", question: "First?", choices: ["a", "b"], multi_select: false },
+        { qid: "q1", question: "Second?", choices: null, multi_select: false },
+      ],
+    }
+    const malformedReq = { id: "c-bad", session_id: "sid-1", variant: "clarify" } as unknown as PromptReq
+    const legacyReq = { id: "c-legacy", session_id: "sid-1", variant: "clarify", question: "Legacy?" } as unknown as PromptReq
+
+    const s = run([
+      { kind: "message.start" },
+      { kind: "prompt", id: "c-batch", req: batchReq },
+      { kind: "prompt.answered", id: "c-batch", label: "a; ok", ok: true },
+      { kind: "prompt", id: "c-bad", req: malformedReq },
+      { kind: "prompt.answered", id: "c-bad", label: "(cancelled)", ok: false },
+      { kind: "prompt", id: "c-legacy", req: legacyReq },
+      { kind: "prompt.answered", id: "c-legacy", label: "yes", ok: true },
+    ])
+
+    const parts = last(s).parts
+    expect(parts[0]).toMatchObject({ type: "prompt", id: "c-batch", answered: { label: "a; ok", ok: true, question: "First?; Second?" } })
+    expect(parts[1]).toMatchObject({ type: "prompt", id: "c-bad", answered: { label: "(cancelled)", ok: false, question: undefined } })
+    expect(parts[2]).toMatchObject({ type: "prompt", id: "c-legacy", answered: { label: "yes", ok: true, question: "Legacy?" } })
   })
 })

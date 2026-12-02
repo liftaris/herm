@@ -20,6 +20,54 @@ describe("prompts", () => {
     t.destroy()
   })
 
+  test("clarify: multi-question batch locks intermediate answers and persists full outcome", async () => {
+    const gw = new MockGateway({
+      "clarify.lock": () => ({ status: "ok", remaining: ["q1"] }),
+    })
+    const t = await mount({ gw })
+    await until(t, () => t.frame().includes("Ready"))
+    act(() => gw.push({ type: "message.start" }))
+    act(() => gw.ask({
+      id: "srq-batch-shell",
+      method: "clarify",
+      params: {
+        session_id: "test-sid",
+        questions: [
+          { qid: "q0", multi_select: false, question: "Pick a branch", choices: ["main", "dev"] },
+          { qid: "q1", multi_select: true, question: "Run which suites?", choices: ["unit", "e2e"] },
+        ],
+      },
+    }))
+    await until(t, () => t.frame().includes("Pick a branch"))
+    expect(t.frame()).toContain("1/2")
+
+    act(() => t.keys.pressKey("2"))
+    await until(t, () => t.frame().includes("Run which suites?"))
+    expect(t.frame()).toContain("2/2 · ✓ dev")
+    expect(gw.last("clarify.lock")?.params).toMatchObject({
+      request_id: "srq-batch-shell",
+      question_id: "q0",
+      answer: "dev",
+    })
+
+    act(() => t.keys.pressKey("1"))
+    await t.settle()
+    act(() => t.keys.pressKey("2"))
+    await t.settle()
+    act(() => t.keys.pressEnter())
+    await until(t, () => gw.last("answer") !== undefined)
+    expect(gw.last("answer")?.params).toMatchObject({
+      id: "srq-batch-shell",
+      answers: { q0: "dev", q1: "unit, e2e" },
+      outcome: "submitted",
+    })
+
+    act(() => gw.push({ type: "message.complete", payload: { text: "done", usage: { input: 0, output: 0, total: 0 } } }))
+    await until(t, () => t.frame().includes("Pick a branch; Run which suites?"))
+    expect(t.frame()).toContain("dev; unit, e2e")
+    t.destroy()
+  })
+
 
   test("sudo: escape cancels with empty password", async () => {
     const t = await mount()

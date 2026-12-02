@@ -13,13 +13,15 @@
 // Esc is the only cancel path.
 
 import {
-  memo, useRef, useState, useEffect, forwardRef, useImperativeHandle,
+  Component, memo, useRef, useState, useEffect, forwardRef, useImperativeHandle,
+  type ErrorInfo, type ReactNode,
 } from "react"
 import { LEFT_BAR } from "../../ui/borders"
 import type { ParsedKey } from "@opentui/core"
 import { useTheme } from "../../theme"
 import { useGateway } from "../../context/gateway"
 import { mkApproval, remember } from "../../context/approval-memory"
+import { clarifyAnswers, clarifyQuestions } from "../../context/server-requests"
 import { MaskInput } from "../../ui/mask-input"
 import type { PromptPart, PromptReq, Part } from "../../types/message"
 
@@ -222,36 +224,55 @@ const Clarify = forwardRef<PromptCardHandle, {
 }>((p, ref) => {
   const theme = useTheme().theme
   const gw = useGateway()
-  const [answers, setAnswers] = useState<Record<string, string | null>>(p.req.answers ?? {})
-  const remaining = p.req.questions.filter(q => !(q.qid in answers))
-  const q = remaining[0] ?? p.req.questions[p.req.questions.length - 1]
-  const choices = q.choices ?? []
+  const questions = clarifyQuestions(p.req)
+  const [answers, setAnswers] = useState<Record<string, string | null>>(() => clarifyAnswers(p.req.answers) ?? {})
+  const remaining = questions.filter(item => !(item.qid in answers))
+  const q = remaining[0] ?? questions[questions.length - 1]
+  const choices = q?.choices ?? []
   const [sel, setSel] = useState(0)
-  const [typing, setTyping] = useState(choices.length === 0)
+  const [typing, setTyping] = useState(Boolean(q && choices.length === 0))
   const [custom, setCustom] = useState("")
   const [selected, setSelected] = useState<string[]>([])
   const [err, setErr] = useState("")
   const done = useRef(false)
 
-  const finish = (next: Record<string, string | null>, outcome: "submitted" | "cancelled") => {
+  const finish = (next: Record<string, string | null>) => {
     if (done.current) return
     done.current = true
     setErr("")
-    void gw.answer(p.req.id, { answers: next, outcome })
-      .then(() => p.onAnswer(Object.values(next).map(v => v ?? "(skipped)").join("; "), Object.values(next).some(v => v !== null)))
+    const ordered = questions.map(item => next[item.qid] ?? null)
+    const summary = ordered.map(v => v ?? "(skipped)").join("; ")
+    void gw.answer(p.req.id, { answers: next, outcome: "submitted" })
+      .then(() => p.onAnswer(summary || "(skipped)", ordered.some(v => v !== null)))
+      .catch((e: Error) => { done.current = false; setErr(e.message) })
+  }
+
+  const cancel = () => {
+    if (done.current) return
+    done.current = true
+    setErr("")
+    const locked = questions.filter(item => item.qid in answers).map(item => answers[item.qid]).filter((v): v is string => Boolean(v))
+    const summary = locked.length ? `${locked.join("; ")} · (cancelled)` : "(cancelled)"
+    void gw.answer(p.req.id, { outcome: "cancelled" })
+      .then(() => p.onAnswer(summary, false))
       .catch((e: Error) => { done.current = false; setErr(e.message) })
   }
 
   const send = (answer: string | null) => {
-    if (done.current) return
+    if (done.current || !q) return
     const next = { ...answers, [q.qid]: answer?.trim() ? answer : null }
-    const following = p.req.questions.find(q => !(q.qid in next))
-    if (!following) { finish(next, "submitted"); return }
+    const following = questions.find(item => !(item.qid in next))
+    if (!following) { finish(next); return }
     done.current = true
     setErr("")
-    void gw.request<{ status: string }>("clarify.lock", { request_id: p.req.id, question_id: q.qid, answer: next[q.qid] })
+    void gw.request<{ status?: string; remaining?: string[] }>("clarify.lock", { request_id: p.req.id, question_id: q.qid, answer: next[q.qid] })
       .then(r => {
-        if (r.status === "expired") throw new Error(`request no longer open: ${p.req.id}`)
+        if (r?.status === "expired") throw new Error(`request no longer open: ${p.req.id}`)
+        if (Array.isArray(r?.remaining) && r.remaining.length === 0) {
+          const ordered = questions.map(item => next[item.qid] ?? null)
+          p.onAnswer(ordered.map(v => v ?? "(skipped)").join("; "), ordered.some(v => v !== null))
+          return
+        }
         setAnswers(next)
         setSel(0)
         setSelected([])
@@ -262,9 +283,17 @@ const Clarify = forwardRef<PromptCardHandle, {
       .finally(() => { done.current = false })
   }
 
-  const cancel = () => finish(Object.fromEntries(p.req.questions.map(q => [q.qid, answers[q.qid] ?? null])), "cancelled")
+  const submitCustom = () => {
+    const extra = custom.trim()
+    if (q?.multi_select && selected.length) {
+      send([...selected, ...(extra && !selected.includes(extra) ? [extra] : [])].join(", "))
+      return
+    }
+    send(custom)
+  }
 
   const pick = (i: number) => {
+    if (!q) return
     if (i === choices.length + 1) { send(null); return }
     if (i === choices.length) { setTyping(true); return }
     if (!q.multi_select) { send(choices[i]); return }
@@ -272,8 +301,12 @@ const Clarify = forwardRef<PromptCardHandle, {
   }
 
   useImperativeHandle(ref, () => ({
-    masked: typing,
+    masked: Boolean(q && typing),
     feed: key => {
+      if (!q) {
+        if (key.name === "escape" || key.name === "return") { cancel(); return true }
+        return false
+      }
       if (key.name === "escape") {
         if (typing && choices.length) { setTyping(false); return true }
         cancel(); return true
@@ -282,30 +315,47 @@ const Clarify = forwardRef<PromptCardHandle, {
       if (key.name === "up") { setSel(s => Math.max(0, s - 1)); return true }
       if (key.name === "down") { setSel(s => Math.min(choices.length + 1, s + 1)); return true }
       if (key.name === "return") {
-        if (sel >= choices.length) pick(sel)
-        else if (q.multi_select && selected.length) send(selected.join(", "))
-        else pick(sel)
+        if (sel >= choices.length) { pick(sel); return true }
+        if (q.multi_select && selected.length) { send(selected.join(", ")); return true }
+        pick(sel)
         return true
       }
       if (key.name === "space" && q.multi_select) { pick(sel); return true }
       const n = digit(key.name)
-      if (n !== null && n >= 1 && n <= choices.length) { pick(n - 1); return true }
+      if (n !== null && n >= 1 && n <= choices.length + 2) { pick(n - 1); return true }
       return false
     },
   }))
+
+  if (!q) return (
+    <Frame tint={theme.accent}>
+      <box flexDirection="column" paddingLeft={1} paddingRight={2} paddingY={1}>
+        <text fg={theme.accent}><strong>Clarification requested</strong></text>
+        <text fg={theme.textMuted}>No valid questions in payload.</text>
+        <box flexDirection="row" gap={1}>
+          <Pill on={false} hot="Esc" label="Cancel" onPick={cancel} />
+        </box>
+        {err ? <text fg={theme.error}>{err}</text> : null}
+      </box>
+    </Frame>
+  )
+
+  const step = `${questions.length - remaining.length + 1}/${questions.length}`
+  const locked = questions.filter(item => item.qid in answers).map(item => answers[item.qid] ?? "(skipped)")
+  const progress = locked.length ? `${step} · ✓ ${cap(locked.join(", "), 80)}` : step
 
   return (
     <Frame tint={theme.accent}>
       <box flexDirection="column" paddingLeft={1} paddingRight={2} paddingY={1}>
         <text fg={theme.accent} wrapMode="word"><strong>{q.question}</strong></text>
-        <text fg={theme.textMuted}>{p.req.questions.length - remaining.length + 1}/{p.req.questions.length}</text>
+        <text fg={theme.textMuted}>{progress}</text>
         {typing ? (
-          <input value={custom} onInput={setCustom} onSubmit={() => send(custom)} focused
+          <input value={custom} onInput={setCustom} onSubmit={submitCustom} focused
             textColor={theme.text} backgroundColor={theme.backgroundElement} focusedBackgroundColor={theme.backgroundElement} />
         ) : (
           <box flexDirection="column">
             {[...choices, "Other (type your answer)", "Skip question"].map((c, i) => (
-              <box key={c} minHeight={1} onMouseDown={() => pick(i)}>
+              <box key={`${i}:${c}`} minHeight={1} onMouseDown={() => pick(i)}>
                 <text fg={sel === i ? theme.text : theme.textMuted} wrapMode="word">
                   {sel === i ? "▸ " : "  "}{i + 1}. {selected.includes(c) ? "[x] " : ""}{c}
                 </text>
@@ -315,7 +365,7 @@ const Clarify = forwardRef<PromptCardHandle, {
           </box>
         )}
         <box flexDirection="row" flexWrap="wrap" gap={1}>
-          {typing ? <Pill on={false} hot="Enter" label="Submit" onPick={() => send(custom)} /> : null}
+          {typing ? <Pill on={false} hot="Enter" label="Submit" onPick={submitCustom} /> : null}
           <Pill on={false} hot="" label="Skip question" onPick={() => send(null)} />
           <Pill on={false} hot="Esc" label="Cancel" onPick={cancel} />
         </box>
@@ -374,44 +424,48 @@ const Masked = forwardRef<PromptCardHandle, {
   )
 })
 
-function same(a: string | undefined, b: string): boolean {
-  return Boolean(a && b && b.toLowerCase().includes(a.toLowerCase()))
+function same(a: unknown, b: unknown): boolean {
+  return typeof a === "string" && typeof b === "string" && Boolean(a && b && b.toLowerCase().includes(a.toLowerCase()))
 }
 
-function cap(s: string, n = 160): string {
-  return s.length <= n ? s : s.slice(0, n - 1) + "…"
+export function cap(s: unknown, n = 160): string {
+  const text = typeof s === "string" ? s : s == null ? "" : String(s)
+  return text.length <= n ? text : text.slice(0, n - 1) + "…"
 }
 
 function question(part: PromptPart): string {
-  const a = part.answered?.question
-  if (a) return a
-  if (part.req.variant === "clarify") return part.req.questions.map(q => q.question).join("; ")
-  if (part.req.variant === "approval") return mkApproval(part.req).question
-  if (part.req.variant === "sudo") return "Sudo required"
-  return part.req.env_var ? `Secret: ${part.req.env_var}` : "Secret required"
+  if (typeof part.answered?.question === "string" && part.answered.question) return part.answered.question
+  const req = part.req as Partial<PromptReq> | undefined
+  const variant = req?.variant ?? part.variant
+  if (variant === "clarify") return clarifyQuestions(req).map(q => q.question).join("; ")
+  if (variant === "approval") return req && req.variant === "approval" ? mkApproval(req as Extract<PromptReq, { variant: "approval" }>).question : "Permission required"
+  if (variant === "sudo") return "Sudo required"
+  const env = req && "env_var" in req && typeof req.env_var === "string" ? req.env_var : ""
+  return env ? `Secret: ${env}` : "Secret required"
 }
 
 function outcome(part: PromptPart): { head: string; body?: string } {
-  const a = part.answered!
+  const label = cap(part.answered?.label)
   if (part.variant === "clarify") {
     const q = cap(question(part))
-    const body = cap(a.label)
-    return same(q, a.label) ? { head: body } : { head: q, body }
+    if (!q) return { head: label || "(clarify)" }
+    return same(q, label) ? { head: label } : { head: q, body: label || undefined }
   }
   if (part.variant === "approval") {
     const q = cap(question(part), 96)
-    return { head: a.label, body: q }
+    return { head: label, body: q || undefined }
   }
-  if (part.variant === "sudo") return { head: `sudo ${a.label}` }
-  const req = part.req as Extract<PromptReq, { variant: "secret" }>
-  return { head: `${req.env_var ?? "secret"} ${a.label}` }
+  if (part.variant === "sudo") return { head: label ? `sudo ${label}` : "sudo" }
+  const req = part.req as Partial<Extract<PromptReq, { variant: "secret" }>> | undefined
+  const name = typeof req?.env_var === "string" && req.env_var ? req.env_var : "secret"
+  return { head: label ? `${name} ${label}` : name }
 }
 
 const Outcome = memo(({ part }: { part: PromptPart }) => {
   const theme = useTheme().theme
-  const a = part.answered!
-  const glyph = a.ok ? "✓" : "✗"
-  const fg = a.ok ? theme.success : theme.error
+  const ok = Boolean(part.answered?.ok)
+  const glyph = ok ? "✓" : "✗"
+  const fg = ok ? theme.success : theme.error
   const text = outcome(part)
   return (
     <box flexDirection="row" paddingLeft={3} marginBottom={1}>
@@ -426,28 +480,65 @@ const Outcome = memo(({ part }: { part: PromptPart }) => {
   )
 })
 
-export const PromptCard = memo(forwardRef<PromptCardHandle, {
+class PromptBoundary extends Component<
+  { id: string; children: ReactNode },
+  { error?: Error }
+> {
+  state: { error?: Error } = {}
+
+  static getDerivedStateFromError(error: Error) {
+    return { error }
+  }
+
+  componentDidCatch(_error: Error, _info: ErrorInfo) {}
+
+  render() {
+    if (this.state.error)
+      return <text>{`Prompt ${this.props.id} failed to render: ${this.state.error.message}`}</text>
+    return this.props.children
+  }
+}
+
+const PromptBody = forwardRef<PromptCardHandle, {
   part: PromptPart
   onAnswer: (id: string, label: string, ok: boolean) => void
 }>((p, ref) => {
   const gw = useGateway()
+  const theme = useTheme().theme
   if (p.part.answered) return <Outcome part={p.part} />
   const answer: Answer = (label, ok) => p.onAnswer(p.part.id, label, ok)
-  const req = p.part.req
-  if (req.variant === "approval")
+  const req = p.part.req as PromptReq | undefined
+  if (req?.variant === "approval")
     return <Approval ref={ref} req={req} onAnswer={answer} />
-  if (req.variant === "clarify")
+  if (req?.variant === "clarify")
     return <Clarify ref={ref} req={req} onAnswer={answer} />
-  if (req.variant === "sudo")
+  if (req?.variant === "sudo")
     return <Masked ref={ref} title="🔒 Sudo required"
                    note="Enter your password to elevate privileges."
                    onSubmit={v => gw.answer(req.id, { value: v })}
                    onAnswer={answer} />
-  return <Masked ref={ref} title={`🔑 Secret: ${req.env_var}`}
-                 note={req.prompt}
-                 onSubmit={v => gw.answer(req.id, { value: v })}
-                 onAnswer={answer} />
-}))
+  if (req?.variant === "secret")
+    return <Masked ref={ref} title={`🔑 Secret: ${req.env_var || "secret"}`}
+                   note={req.prompt || ""}
+                   onSubmit={v => gw.answer(req.id, { value: v })}
+                   onAnswer={answer} />
+  return (
+    <Frame tint={theme.warning}>
+      <box paddingLeft={1} paddingRight={2} paddingY={1}>
+        <text fg={theme.textMuted}>{`Unsupported prompt (${String(p.part?.variant ?? "unknown")})`}</text>
+      </box>
+    </Frame>
+  )
+})
+
+export const PromptCard = memo(forwardRef<PromptCardHandle, {
+  part: PromptPart
+  onAnswer: (id: string, label: string, ok: boolean) => void
+}>((p, ref) => (
+  <PromptBoundary key={`${p.part?.id ?? ""}:${Boolean(p.part?.answered)}`} id={String(p.part?.id ?? "unknown")}>
+    <PromptBody ref={ref} part={p.part} onAnswer={p.onAnswer} />
+  </PromptBoundary>
+)))
 
 /** Find the single pending prompt across all messages. The gateway
  *  blocks on the answer, so there's at most one. */

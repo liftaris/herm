@@ -157,6 +157,182 @@ describe("PromptCard.Clarify", () => {
     expect(f).toContain("write a concise status update")
     expect(f).toContain("Use the shorter terminal-friendly wording")
   })
+
+  test("single-question 'Other' opens freeform, Esc returns to choices, and Skip sends null", async () => {
+    const gw = new MockGateway(); gw.ok = true
+    const ref = createRef<PromptCardHandle>()
+    const outcomes: Array<{ label: string; ok: boolean }> = []
+    const part: PromptPart = {
+      type: "prompt", id: "c-single", variant: "clarify",
+      req: {
+        variant: "clarify", id: "r-single", session_id: "test-sid",
+        questions: [{ qid: "q0", multi_select: false, question: "Pick env", choices: ["prod", "staging"] }],
+      },
+    }
+    await using t = await mountNode(
+      <PromptCard ref={ref} part={part} onAnswer={(_, label, ok) => outcomes.push({ label, ok })} />,
+      { gw },
+    )
+    expect(ref.current!.masked).toBe(false)
+
+    act(() => ref.current!.feed({ name: "3" } as never))
+    await until(t, () => ref.current!.masked === true)
+
+    act(() => ref.current!.feed({ name: "escape" } as never))
+    await until(t, () => ref.current!.masked === false)
+    expect(gw.last("answer")).toBeUndefined()
+    expect(t.frame()).toContain("1. prod")
+
+    act(() => ref.current!.feed({ name: "4" } as never))
+    await until(t, () => gw.last("answer") !== undefined)
+    expect(gw.last("answer")?.params).toMatchObject({ id: "r-single", answers: { q0: null }, outcome: "submitted" })
+    expect(outcomes).toEqual([{ label: "(skipped)", ok: false }])
+  })
+
+  test("batch clarify locks per qid, shows locked recap, toggles multi-select, and submits ordered summary", async () => {
+    const locks: Array<Record<string, unknown>> = []
+    const gw = new MockGateway({
+      "clarify.lock": params => {
+        locks.push(params)
+        return { status: "ok", remaining: ["pending"] }
+      },
+    })
+    gw.ok = true
+    const ref = createRef<PromptCardHandle>()
+    const outcomes: Array<{ label: string; ok: boolean }> = []
+    const part: PromptPart = {
+      type: "prompt", id: "c-batch", variant: "clarify",
+      req: {
+        variant: "clarify", id: "r-batch", session_id: "test-sid",
+        questions: [
+          { qid: "q0", multi_select: false, question: "Pick a branch", choices: ["main", "dev"] },
+          { qid: "q1", multi_select: true, question: "Which targets?", choices: ["linux", "mac", "win"] },
+          { qid: "q2", multi_select: false, question: "Extra note?", choices: null },
+        ],
+      },
+    }
+    await using t = await mountNode(
+      <PromptCard ref={ref} part={part} onAnswer={(_, label, ok) => outcomes.push({ label, ok })} />,
+      { gw },
+    )
+    expect(t.frame()).toContain("Pick a branch")
+    expect(t.frame()).toContain("1/3")
+
+    act(() => ref.current!.feed({ name: "1" } as never))
+    await until(t, () => t.frame().includes("Which targets?"))
+    expect(t.frame()).toContain("2/3 · ✓ main")
+    expect(locks).toHaveLength(1)
+    expect(locks[0]).toMatchObject({ request_id: "r-batch", question_id: "q0", answer: "main" })
+
+    act(() => ref.current!.feed({ name: "space" } as never))
+    act(() => ref.current!.feed({ name: "2" } as never))
+    act(() => ref.current!.feed({ name: "3" } as never))
+    act(() => ref.current!.feed({ name: "2" } as never))
+    await until(t, () => t.frame().includes("[x] linux") && t.frame().includes("[x] win"))
+    expect(t.frame()).not.toContain("[x] mac")
+
+    act(() => ref.current!.feed({ name: "return" } as never))
+    await until(t, () => t.frame().includes("Extra note?"))
+    expect(t.frame()).toContain("3/3 · ✓ main, linux, win")
+    expect(locks).toHaveLength(2)
+    expect(locks[1]).toMatchObject({ request_id: "r-batch", question_id: "q1", answer: "linux, win" })
+
+    await act(async () => { await t.keys.typeText("ship it") })
+    await t.settle()
+    act(() => t.keys.pressEnter())
+    await until(t, () => gw.last("answer") !== undefined)
+    expect(gw.last("answer")?.params).toMatchObject({
+      id: "r-batch",
+      answers: { q0: "main", q1: "linux, win", q2: "ship it" },
+      outcome: "submitted",
+    })
+    expect(outcomes).toEqual([{ label: "main; linux, win; ship it", ok: true }])
+  })
+
+  test("batch clarify Esc cancels without overwriting unlocked qids and preserves locked recap", async () => {
+    const gw = new MockGateway({
+      "clarify.lock": () => ({ status: "ok", remaining: ["q1"] }),
+    })
+    gw.ok = true
+    const ref = createRef<PromptCardHandle>()
+    const outcomes: Array<{ label: string; ok: boolean }> = []
+    const part: PromptPart = {
+      type: "prompt", id: "c-cancel", variant: "clarify",
+      req: {
+        variant: "clarify", id: "r-cancel", session_id: "test-sid",
+        questions: [
+          { qid: "q0", multi_select: false, question: "First?", choices: ["alpha", "beta"] },
+          { qid: "q1", multi_select: false, question: "Second?", choices: ["gamma", "delta"] },
+        ],
+      },
+    }
+    await using t = await mountNode(
+      <PromptCard ref={ref} part={part} onAnswer={(_, label, ok) => outcomes.push({ label, ok })} />,
+      { gw },
+    )
+    act(() => ref.current!.feed({ name: "1" } as never))
+    await until(t, () => t.frame().includes("Second?"))
+
+    act(() => ref.current!.feed({ name: "escape" } as never))
+    await until(t, () => gw.last("answer") !== undefined)
+    expect(gw.last("answer")?.params).toEqual({ id: "r-cancel", outcome: "cancelled" })
+    expect(outcomes).toEqual([{ label: "alpha · (cancelled)", ok: false }])
+  })
+
+  test("defensively renders malformed, empty, legacy, and throwing prompt payloads without crashing TUI", async () => {
+    const origErr = console.error
+    console.error = () => {}
+    try {
+      const gw = new MockGateway(); gw.ok = true
+      const brokenReq = {} as PromptPart["req"]
+      Object.defineProperty(brokenReq, "variant", {
+        get() { throw new Error("corrupt prompt getter") },
+      })
+
+      await using t = await mountNode(
+        <box flexDirection="column">
+          <text>TUI_ALIVE_SENTINEL</text>
+          <PromptCard part={{
+            type: "prompt", id: "m-batch-outcome", variant: "clarify",
+            req: { variant: "clarify", id: "r-m1", session_id: "s", questions: [{ qid: "q0", question: "Batch q0", choices: ["a"], multi_select: false }] },
+            answered: { label: "a", ok: true, at: 0 },
+          }} onAnswer={() => {}} />
+          <PromptCard part={{
+            type: "prompt", id: "m-missing-question", variant: "clarify",
+            req: { variant: "clarify", id: "r-m2", session_id: "s" } as unknown as PromptPart["req"],
+            answered: { label: undefined as unknown as string, ok: false, at: 0 },
+          }} onAnswer={() => {}} />
+          <PromptCard part={{
+            type: "prompt", id: "m-legacy-single", variant: "clarify",
+            req: { variant: "clarify", id: "r-m3", session_id: "s", question: "Legacy prompt?", choices: ["x", "y"] } as unknown as PromptPart["req"],
+          }} onAnswer={() => {}} />
+          <PromptCard part={{
+            type: "prompt", id: "m-empty-questions", variant: "clarify",
+            req: { variant: "clarify", id: "r-m4", session_id: "s", questions: [] },
+          }} onAnswer={() => {}} />
+          <PromptCard part={{
+            type: "prompt", id: "m-missing-req", variant: "clarify",
+            req: undefined as unknown as PromptPart["req"],
+          }} onAnswer={() => {}} />
+          <PromptCard part={{
+            type: "prompt", id: "m-throwing", variant: "clarify",
+            req: brokenReq,
+          }} onAnswer={() => {}} />
+        </box>,
+        { gw, width: 100, height: 36 },
+      )
+      const f = t.frame()
+      expect(f).toContain("TUI_ALIVE_SENTINEL")
+      expect(f).toContain("Batch q0")
+      expect(f).toContain("(clarify)")
+      expect(f).toContain("Legacy prompt?")
+      expect(f).toContain("No valid questions in payload.")
+      expect(f).toContain("Unsupported prompt (clarify)")
+      expect(f).toContain("Prompt m-throwing failed to render: corrupt prompt getter")
+    } finally {
+      console.error = origErr
+    }
+  })
 })
 
 describe("pending()", () => {

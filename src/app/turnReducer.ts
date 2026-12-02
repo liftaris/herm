@@ -5,6 +5,7 @@
 import type { Message, Part, TextPart, ToolPart, PromptPart, PromptReq, Usage } from "../types/message"
 import { mid, pid } from "../types/message"
 import type { SubagentPayload, TranscriptMessage } from "../context/wire"
+import { clarifyQuestions } from "../context/server-requests"
 import { sanitize } from "../utils/sanitize"
 
 export type TurnState = {
@@ -415,11 +416,16 @@ function updatePrompt(messages: Message[], id: string, fn: (p: PromptPart) => Pr
   })
 }
 
-function promptQuestion(req: PromptReq): string | undefined {
-  if (req.variant === "clarify") return req.questions.map(q => q.question).join("; ")
+function promptQuestion(req: PromptReq | undefined): string | undefined {
+  if (!req || typeof req !== "object") return undefined
+  if (req.variant === "clarify") {
+    const summary = clarifyQuestions(req).map(q => q.question).join("; ")
+    return summary || undefined
+  }
   if (req.variant === "approval") return req.description || "Shell command"
   if (req.variant === "sudo") return "Sudo required"
-  return req.env_var ? `Secret: ${req.env_var}` : "Secret required"
+  if (req.variant === "secret") return req.env_var ? `Secret: ${req.env_var}` : "Secret required"
+  return undefined
 }
 
 function upsertThinking(messages: Message[], text: string, final: boolean, verbose?: boolean): Message[] {
