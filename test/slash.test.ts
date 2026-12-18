@@ -24,6 +24,16 @@ describe("slash", () => {
     expect(matchSub([cmd({ name: "foo" })], "/foo x")).toBeNull() // no subcommands
   })
 
+  test("matchSub skips a usage placeholder named like the command", () => {
+    // Hermes catalog: sub["/model"] = ["model", "reset"], where "model" is
+    // the usage placeholder, not an argument.
+    const list = [cmd({ name: "model", subcommands: ["model", "reset"] })]
+    expect(matchSub(list, "/model ")?.map(c => c.name)).toEqual(["model reset"])
+    expect(matchSub(list, "/model r")?.map(c => c.name)).toEqual(["model reset"])
+    expect(matchSub(list, "/model m")).toBeNull()
+    expect(matchSub([cmd({ name: "model", subcommands: ["model"] })], "/model ")).toBeNull()
+  })
+
   test("sort orders by CATEGORY_ORDER then name", () => {
     const r = sort([
       cmd({ name: "b", category: "Info" }),

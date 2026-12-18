@@ -127,8 +127,12 @@ export function matchSub(list: ReadonlyArray<SlashCommand>, input: string): Slas
   const sub = m[2]
   const cmd = list.find(c => c.name === name || c.aliases.includes(name))
   if (!cmd || cmd.subcommands.length === 0) return null
+  // Hermes advertises usage placeholders next to real arguments, e.g.
+  // sub["/model"] = ["model", "reset"]. Completing the placeholder would
+  // insert the command's own name (/model model), which is no argument.
+  const args = cmd.subcommands.filter(s => s.toLowerCase() !== cmd.name.toLowerCase())
   const q = sub.toLowerCase()
-  const matches = cmd.subcommands.filter(s => s.toLowerCase().startsWith(q))
+  const matches = args.filter(s => s.toLowerCase().startsWith(q))
   if (matches.length === 0) return null
   return matches.map(s => ({
     ...cmd,
