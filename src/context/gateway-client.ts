@@ -14,6 +14,17 @@ const STARTUP_MS = 15_000
 const REQUEST_MS = 120_000
 const WS_OPEN = 1
 const decoder = new TextDecoder()
+const NO_SESSION_ID = new Set([
+  "runtime.describe",
+  "client.capabilities",
+  "gateway.ping",
+  "session.create",
+  "session.list",
+  "session.active_list",
+  "session.most_recent",
+  "agents.list",
+  "skills.manage",
+])
 
 export type GatewayEventSource = "websocket" | "control" | "internal"
 
@@ -409,7 +420,7 @@ export class GatewayClient extends EventEmitter {
     if (generation !== this.generation) throw new Error("gateway restarted")
     const contract = this.native && method === "session.create" ? await this.describe() : null
     if (generation !== this.generation || this.stopped) throw new Error("gateway restarted")
-    const merged = this.sid && params.session_id === undefined && !["runtime.describe", "client.capabilities", "gateway.ping", "session.create"].includes(method)
+    const merged = this.sid && params.session_id === undefined && !NO_SESSION_ID.has(method)
       ? { session_id: this.sid, ...params } : params
     const frame = this.native ? canonical.prepare(method, merged, contract, this.subscriptions) : { method, params: merged }
     const rid = `r${++this.id}`
