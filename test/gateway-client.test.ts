@@ -246,6 +246,38 @@ describe("GatewayClient websocket attach mode", () => {
     expect(() => websocketUrl("ftp://gateway.test/?token=abc"))
       .toThrow("unsupported gateway URL protocol: ftp:")
   })
+
+  test("does not inject session_id into dashboard methods that reject it", async () => {
+    process.env.HERM_GATEWAY_URL = "ws://gateway.test/api/ws?token=abc"
+    globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket
+    const gw = new GatewayClient()
+
+    gw.start()
+    const ws = FakeSocket.list[0]!
+    ws.open()
+    await Bun.sleep(0)
+    gw.setSession("active-sid")
+
+    const methods = ["session.list", "session.active_list", "session.most_recent", "agents.list", "skills.manage"]
+    for (const method of methods) {
+      const req = gw.request(method, { limit: 5 })
+      await Bun.sleep(0)
+      const frame = JSON.parse(ws.sent.at(-1)!) as { id: string; params: Record<string, unknown> }
+      ws.message(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: {} }))
+      await req
+      expect(frame.params.session_id).toBeUndefined()
+      expect(frame.params.limit).toBe(5)
+    }
+
+    const titleReq = gw.request("session.title")
+    await Bun.sleep(0)
+    const titleFrame = JSON.parse(ws.sent.at(-1)!) as { id: string; params: Record<string, unknown> }
+    ws.message(JSON.stringify({ jsonrpc: "2.0", id: titleFrame.id, result: { title: "" } }))
+    await titleReq
+    expect(titleFrame.params.session_id).toBe("active-sid")
+
+    gw.kill()
+  })
 })
 
 const ev = (value: unknown) => value as GatewayEvent
